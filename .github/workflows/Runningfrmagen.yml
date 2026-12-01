@@ -1,0 +1,437 @@
+# Claude x ARMSX2 - framegen
+#
+# Cara pakai (ringkas):
+#  1. Fork ARMSX2/ARMSX2 ke akunmu (workflow ini dipasang di FORK, bukan di repo upstream).
+#  2. Fork > Settings > Secrets and variables > Actions > New repository secret:
+#       nama  : ANTHROPIC_API_KEY
+#       isi   : API key dari console.anthropic.com
+#  3. Fork > Settings > Actions > General > Workflow permissions:
+#       pilih "Read and write permissions" dan centang
+#       "Allow GitHub Actions to create and approve pull requests".
+#  4. Simpan file ini sebagai .github/workflows/claude-armsx2-framegen.yml di branch utama fork.
+#  5. Tab Actions > "Claude x ARMSX2 framegen" > Run workflow.
+#     Hasilnya: draft PR berisi patch. Setelah itu balas di PR dengan "@claude ..." untuk revisi.
+#
+# Catatan: Claude di sini tidak bisa build APK atau tes di perangkat. Build dan tes tetap dilakukan manual.
+
+name: Claude x ARMSX2 framegen
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_branch:
+        description: "Branch dasar untuk PR"
+        required: true
+        default: "master"
+      model:
+        description: "Model Claude"
+        required: true
+        default: "claude-opus-5-5"
+      max_turns:
+        description: "Batas langkah agent (makin besar makin mahal)"
+        required: true
+        default: "80"
+      extra_instructions:
+        description: "Instruksi tambahan (opsional)"
+        required: false
+        default: ""
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+concurrency:
+  group: claude-armsx2-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------
+  # 1) Claude mengerjakan fitur lalu workflow membuka draft PR
+  # ---------------------------------------------------------------
+  implement:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base_branch }}
+          fetch-depth: 1
+
+      - name: Tambahkan preset framegen ke repo
+        run: |
+          mkdir -p framegen/shaders
+          cat > framegen/framegen.slangp <<'FRAMEGEN_EOF'
+          shaders = "6"
+
+          shader0 = "shaders/fg-luma.slang"
+          filter_linear0 = "true"
+          wrap_mode0 = "clamp_to_edge"
+          scale_type0 = "source"
+          scale0 = "0.5"
+          alias0 = "FG_L1"
+
+          shader1 = "shaders/fg-down.slang"
+          filter_linear1 = "true"
+          wrap_mode1 = "clamp_to_edge"
+          scale_type1 = "source"
+          scale1 = "0.5"
+
+          shader2 = "shaders/fg-motion-coarse.slang"
+          filter_linear2 = "true"
+          wrap_mode2 = "clamp_to_edge"
+          scale_type2 = "source"
+          scale2 = "0.5"
+          float_framebuffer2 = "true"
+
+          shader3 = "shaders/fg-motion-fine.slang"
+          filter_linear3 = "true"
+          wrap_mode3 = "clamp_to_edge"
+          scale_type3 = "source"
+          scale3 = "2.0"
+          float_framebuffer3 = "true"
+
+          shader4 = "shaders/fg-median.slang"
+          filter_linear4 = "true"
+          wrap_mode4 = "clamp_to_edge"
+          scale_type4 = "source"
+          scale4 = "1.0"
+          float_framebuffer4 = "true"
+
+          shader5 = "shaders/fg-interpolate.slang"
+          filter_linear5 = "true"
+          wrap_mode5 = "clamp_to_edge"
+          scale_type5 = "viewport"
+          scale5 = "1.0"
+          FRAMEGEN_EOF
+          cat > framegen/shaders/fg-down.slang <<'FRAMEGEN_EOF'
+          #version 450
+
+          layout(std140, set = 0, binding = 0) uniform UBO {
+            mat4 MVP;
+            vec4 SourceSize;
+            vec4 OutputSize;
+            vec4 OriginalSize;
+            uint TotalSubFrames;
+            uint CurrentSubFrame;
+          } params;
+
+
+          #pragma stage vertex
+          layout(location = 0) in vec4 Position;
+          layout(location = 1) in vec2 TexCoord;
+          layout(location = 0) out vec2 vTexCoord;
+          void main() { gl_Position = params.MVP * Position; vTexCoord = TexCoord; }
+
+          #pragma stage fragment
+          layout(location = 0) in vec2 vTexCoord;
+          layout(location = 0) out vec4 FragColor;
+          layout(set = 0, binding = 2) uniform sampler2D Source;
+
+          // Frame is generated only on sub-frame 1 of 2; otherwise skip the work.
+          #define GENERATING (params.TotalSubFrames == 2u && params.CurrentSubFrame == 1u)
+          void main(){ FragColor = texture(Source, vTexCoord); }
+          FRAMEGEN_EOF
+          cat > framegen/shaders/fg-interpolate.slang <<'FRAMEGEN_EOF'
+          #version 450
+
+          layout(std140, set = 0, binding = 0) uniform UBO {
+            mat4 MVP;
+            vec4 SourceSize;
+            vec4 OutputSize;
+            vec4 OriginalSize;
+            uint TotalSubFrames;
+            uint CurrentSubFrame;
+            float FG_PIXEL;
+            float FG_REJECT;
+            float FG_DEBUG;
+          } params;
+
+          #pragma parameter FG_PIXEL "Pixel Art Mode (sharp)" 0 0 1 1
+          #pragma parameter FG_REJECT "Artifact Rejection Threshold" 0.18 0.02 0.6 0.02
+          #pragma parameter FG_DEBUG "Debug (1 = tint generated, 2 = motion)" 0 0 2 1
+
+          #pragma stage vertex
+          layout(location = 0) in vec4 Position;
+          layout(location = 1) in vec2 TexCoord;
+          layout(location = 0) out vec2 vTexCoord;
+          void main() { gl_Position = params.MVP * Position; vTexCoord = TexCoord; }
+
+          #pragma stage fragment
+          layout(location = 0) in vec2 vTexCoord;
+          layout(location = 0) out vec4 FragColor;
+          layout(set = 0, binding = 2) uniform sampler2D Source;
+          layout(set = 0, binding = 3) uniform sampler2D Original;
+          layout(set = 0, binding = 4) uniform sampler2D OriginalHistory1;
+
+          // Frame is generated only on sub-frame 1 of 2; otherwise skip the work.
+          #define GENERATING (params.TotalSubFrames == 2u && params.CurrentSubFrame == 1u)
+          vec2 Snap(vec2 uv){
+            return params.FG_PIXEL > 0.5 ? (floor(uv * params.OriginalSize.xy) + 0.5) * params.OriginalSize.zw : uv;
+          }
+          float Diff(vec3 a, vec3 b){ vec3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
+          void main(){
+            vec2 uv = vTexCoord;
+            vec3 cur = texture(Original, Snap(uv)).rgb;
+            if (!GENERATING) { FragColor = vec4(cur, 1.0); return; }   // real frame
+            vec2 M = texture(Source, uv).rg;
+            if (params.FG_PIXEL > 0.5) M = floor(M * 0.5 + 0.5) * 2.0;
+            vec2 h = 0.5 * M * params.OriginalSize.zw;
+            vec3 prev = texture(OriginalHistory1, Snap(uv)).rgb;
+            vec3 a = texture(OriginalHistory1, Snap(uv - h)).rgb;
+            vec3 b = texture(Original, Snap(uv + h)).rgb;
+            vec3 col = 0.5 * (a + b);
+            // bad match (occlusion, scene cut): fall back to the real frame instead of ghosting
+            col = mix(col, cur, smoothstep(params.FG_REJECT, params.FG_REJECT * 2.0, Diff(a, b)));
+            if (Diff(prev, cur) < 2.0 / 255.0) col = cur;              // static pixels (HUD, text)
+            if (params.FG_DEBUG > 1.5) col = vec3(0.5 + M / 32.0, 0.5);
+            else if (params.FG_DEBUG > 0.5) col *= vec3(1.0, 0.3, 0.3);
+            FragColor = vec4(col, 1.0);
+          }
+          FRAMEGEN_EOF
+          cat > framegen/shaders/fg-luma.slang <<'FRAMEGEN_EOF'
+          #version 450
+
+          layout(std140, set = 0, binding = 0) uniform UBO {
+            mat4 MVP;
+            vec4 SourceSize;
+            vec4 OutputSize;
+            vec4 OriginalSize;
+            uint TotalSubFrames;
+            uint CurrentSubFrame;
+          } params;
+
+
+          #pragma stage vertex
+          layout(location = 0) in vec4 Position;
+          layout(location = 1) in vec2 TexCoord;
+          layout(location = 0) out vec2 vTexCoord;
+          void main() { gl_Position = params.MVP * Position; vTexCoord = TexCoord; }
+
+          #pragma stage fragment
+          layout(location = 0) in vec2 vTexCoord;
+          layout(location = 0) out vec4 FragColor;
+          layout(set = 0, binding = 2) uniform sampler2D Source;
+          layout(set = 0, binding = 3) uniform sampler2D Original;
+          layout(set = 0, binding = 4) uniform sampler2D OriginalHistory1;
+
+          // Frame is generated only on sub-frame 1 of 2; otherwise skip the work.
+          #define GENERATING (params.TotalSubFrames == 2u && params.CurrentSubFrame == 1u)
+          const vec3 W = vec3(0.299, 0.587, 0.114);
+          void main(){
+            FragColor = vec4(dot(texture(Original, vTexCoord).rgb, W), dot(texture(OriginalHistory1, vTexCoord).rgb, W), 0.0, 1.0);
+          }
+          FRAMEGEN_EOF
+          cat > framegen/shaders/fg-median.slang <<'FRAMEGEN_EOF'
+          #version 450
+
+          layout(std140, set = 0, binding = 0) uniform UBO {
+            mat4 MVP;
+            vec4 SourceSize;
+            vec4 OutputSize;
+            vec4 OriginalSize;
+            uint TotalSubFrames;
+            uint CurrentSubFrame;
+          } params;
+
+
+          #pragma stage vertex
+          layout(location = 0) in vec4 Position;
+          layout(location = 1) in vec2 TexCoord;
+          layout(location = 0) out vec2 vTexCoord;
+          void main() { gl_Position = params.MVP * Position; vTexCoord = TexCoord; }
+
+          #pragma stage fragment
+          layout(location = 0) in vec2 vTexCoord;
+          layout(location = 0) out vec4 FragColor;
+          layout(set = 0, binding = 2) uniform sampler2D Source;
+
+          // Frame is generated only on sub-frame 1 of 2; otherwise skip the work.
+          #define GENERATING (params.TotalSubFrames == 2u && params.CurrentSubFrame == 1u)
+          void main(){
+            vec2 v[9]; int n = 0;
+            for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
+              v[n++] = texture(Source, vTexCoord + vec2(x, y) * params.SourceSize.zw).rg;
+            vec2 best = v[4]; float bd = 1e20;
+            for (int i = 0; i < 9; ++i) {
+              float d = 0.0;
+              for (int j = 0; j < 9; ++j) d += distance(v[i], v[j]);
+              if (d < bd) { bd = d; best = v[i]; }
+            }
+            FragColor = vec4(best, 0.0, 1.0);
+          }
+          FRAMEGEN_EOF
+          cat > framegen/shaders/fg-motion-coarse.slang <<'FRAMEGEN_EOF'
+          #version 450
+
+          layout(std140, set = 0, binding = 0) uniform UBO {
+            mat4 MVP;
+            vec4 SourceSize;
+            vec4 OutputSize;
+            vec4 OriginalSize;
+            uint TotalSubFrames;
+            uint CurrentSubFrame;
+            float FG_RANGE;
+          } params;
+
+          #pragma parameter FG_RANGE "Motion Search Range (x4 px)" 5 1 8 1
+
+          #pragma stage vertex
+          layout(location = 0) in vec4 Position;
+          layout(location = 1) in vec2 TexCoord;
+          layout(location = 0) out vec2 vTexCoord;
+          void main() { gl_Position = params.MVP * Position; vTexCoord = TexCoord; }
+
+          #pragma stage fragment
+          layout(location = 0) in vec2 vTexCoord;
+          layout(location = 0) out vec4 FragColor;
+          layout(set = 0, binding = 2) uniform sampler2D Source;
+
+          // Frame is generated only on sub-frame 1 of 2; otherwise skip the work.
+          #define GENERATING (params.TotalSubFrames == 2u && params.CurrentSubFrame == 1u)
+          // F = motion from previous to current frame, in texels of this pass' input
+          float Cost(vec2 F){
+            vec2 px = params.SourceSize.zw;
+            float s = 0.0;
+            for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+              vec2 o = vec2(x, y) * 1.5;
+              float prev = texture(Source, vTexCoord + (o - 0.5 * F) * px).g;
+              float cur  = texture(Source, vTexCoord + (o + 0.5 * F) * px).r;
+              s += abs(cur - prev);
+            }
+            return s / 9.0;
+          }
+          void main(){
+            vec2 best = vec2(0.0);
+            if (GENERATING) {
+              float bc = Cost(best);
+              int R = int(params.FG_RANGE);
+              if (bc > 0.004)
+                for (int y = -R; y <= R; ++y) for (int x = -R; x <= R; ++x) {
+                  vec2 F = vec2(x, y);
+                  float c = Cost(F) + 0.0015 * length(F);
+                  if (c < bc) { bc = c; best = F; }
+                }
+            }
+            // store in source-frame pixels
+            FragColor = vec4(best * params.OriginalSize.xy * params.SourceSize.zw, 0.0, 1.0);
+          }
+          FRAMEGEN_EOF
+          cat > framegen/shaders/fg-motion-fine.slang <<'FRAMEGEN_EOF'
+          #version 450
+
+          layout(std140, set = 0, binding = 0) uniform UBO {
+            mat4 MVP;
+            vec4 SourceSize;
+            vec4 OutputSize;
+            vec4 OriginalSize;
+            uint TotalSubFrames;
+            uint CurrentSubFrame;
+          } params;
+
+
+          #pragma stage vertex
+          layout(location = 0) in vec4 Position;
+          layout(location = 1) in vec2 TexCoord;
+          layout(location = 0) out vec2 vTexCoord;
+          void main() { gl_Position = params.MVP * Position; vTexCoord = TexCoord; }
+
+          #pragma stage fragment
+          layout(location = 0) in vec2 vTexCoord;
+          layout(location = 0) out vec4 FragColor;
+          layout(set = 0, binding = 2) uniform sampler2D Source;
+          layout(set = 0, binding = 3) uniform sampler2D FG_L1;
+
+          // Frame is generated only on sub-frame 1 of 2; otherwise skip the work.
+          #define GENERATING (params.TotalSubFrames == 2u && params.CurrentSubFrame == 1u)
+          // M = motion in source-frame pixels
+          float Cost(vec2 M){
+            vec2 px = params.OriginalSize.zw;
+            float s = 0.0;
+            for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+              vec2 o = vec2(x, y) * 2.0;
+              float prev = texture(FG_L1, vTexCoord + (o - 0.5 * M) * px).g;
+              float cur  = texture(FG_L1, vTexCoord + (o + 0.5 * M) * px).r;
+              s += abs(cur - prev);
+            }
+            return s / 9.0 + 0.0003 * length(M);
+          }
+          void main(){
+            vec2 best = vec2(0.0);
+            if (GENERATING) {
+              float bc = Cost(best);
+              vec2 d = params.SourceSize.zw;
+              vec2 cand[5] = vec2[5](vec2(0.0), vec2(d.x, 0.0), vec2(-d.x, 0.0), vec2(0.0, d.y), vec2(0.0, -d.y));
+              for (int i = 0; i < 5; ++i) {
+                vec2 M = texture(Source, vTexCoord + cand[i]).rg;
+                float c = Cost(M);
+                if (c < bc) { bc = c; best = M; }
+              }
+              vec2 base = best;
+              for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+                vec2 M = base + vec2(x, y);
+                float c = Cost(M);
+                if (c < bc) { bc = c; best = M; }
+              }
+            }
+            FragColor = vec4(best, 0.0, 1.0);
+          }
+          FRAMEGEN_EOF
+
+      - name: Validasi shader dengan glslang (informasi saja)
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq glslang-tools >/dev/null
+          python3 - <<'PY'
+          import re, glob, os, subprocess, sys
+          bad = 0
+          strip = lambda s: re.sub(r'^#pragma (stage|parameter).*$', '', s, flags=re.M)
+          for f in sorted(glob.glob('framegen/shaders/*.slang')):
+              src = open(f).read()
+              vi = src.index('#pragma stage vertex')
+              fi = src.index('#pragma stage fragment')
+              header, vert, frag = src[:vi], src[vi:fi], src[fi:]
+              for stage, body in (('vert', vert), ('frag', frag)):
+                  out = f'/tmp/{os.path.basename(f)}.{stage}'
+                  open(out, 'w').write(strip(header) + strip(body))
+                  r = subprocess.run(['glslangValidator', '-V', '-S', stage, out, '-o', out + '.spv'],
+                                     capture_output=True, text=True)
+                  ok = r.returncode == 0
+                  print(('OK   ' if ok else 'FAIL ') + f + ' [' + stage + ']')
+                  if not ok:
+                      bad += 1
+                      print(r.stdout + r.stderr)
+                      print('::warning file=' + f + '::' + stage + ' stage failed glslangValidator')
+          sys.exit(1 if bad else 0)
+          PY
+
+      - name: Jalankan Claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            You are working in a fork of ARMSX2 (PlayStation 2 emulator for Android, based on PCSX2).
+
+            TASK
+            Make ARMSX2's librashader shader chain support the frame-generation preset in `framegen/framegen.slangp` (shaders in `framegen/shaders/`). Do not rewrite the interpolation logic of the shaders.
+
+            HOW THE PRESET WORKS
+            - It is a RetroArch-style "shader subframes" frame interpolator. It reads the uniforms TotalSubFrames and CurrentSubFrame.
+            - With TotalSubFrames == 2 and CurrentSubFrame == 1 it outputs a generated frame: the midpoint between OriginalHistory1 (previous game frame) and Original (current game frame). For any other values it outputs the real frame (Original) unchanged.
+            - librashader FrameOptions has total_subframes (default 1) and current_subframe (1-based, default 1). librashader pushes history on EVERY frame() call, so calling the chain twice with the same input for one game frame gives OriginalHistory1 = previous game frame on the first call. That is exactly what the preset expects.
+            - Intended order per game frame N: call A (total=2, current=1) -> present the generated frame; call B (total=2, current=2) -> present real frame N, half a frame interval later.
+            - With default options (total=1) the preset is a pass-through, which is most likely what ARMSX2 does today.
+
+            WHAT TO DO
+            1. Explore first. Find where ARMSX2 integrates librashader (search for: librashader, libra_vk_filter_chain_frame, frame_vk_opt_t, .slangp, "shader chain") and how frames are composed, presented, paced and skipped (duplicate frames, manual skips, presentation cap, frame limiter). Read the code before changing it. Do not invent APIs: verify that every function, struct field and setting you use exists in this repo or in the vendored librashader header.
+            2. Add an option "Frame Generation (2x)", off by default, persisted like the other shader-chain settings and shown in the existing settings UI next to them (use whatever UI toolkit this repo uses). It only has an effect while a shader chain is active.
+            3. When enabled, for each game frame that gets presented: run the chain twice as described above with the same source texture and present both results. Pace them so the second present happens half a frame interval after the first, relative to the existing limiter/swapchain timing. Choose the least invasive approach after reading how presentation works here.
+            4. Do not skip the chain for frames that belong to a pair. Define and document sensible behaviour for 30 fps content on a 60 Hz output and for 60 fps content on a 60 Hz output. When the display cannot show 2x, fall back to the normal single pass-through call and say so in the option's description.
+            5. When the option is disabled, behaviour must stay identical to today (total_subframes=1, current_subframe=1, one chain call per presented frame).
+            6. Respect librashader's per-frame temporaries: it recycles image views and framebuffers frames_in_flight chain frames later. Make sure two chain frames are never recorded into one command b
